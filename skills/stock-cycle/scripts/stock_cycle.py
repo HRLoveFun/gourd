@@ -346,6 +346,68 @@ def build_model(data):
             'bars': bars, 'bar_labels': bar_labels, 'n_split': n_split,
             'shares_tbl': shares_tbl, 'name': data.get('name', '')}
 
+# ---------------- 指数模式（中证指数有限公司官方数据） ----------------
+def get_index_data(code, refresh=False):
+    """中证指数官方接口：日度开高低收 + 滚动市盈率（字段 peg，自 2011-06-28 起）。"""
+    cdir = CACHE_DIR / ('IDX' + code)
+    cdir.mkdir(parents=True, exist_ok=True)
+    fcache = cdir / 'raw.json'
+    if fcache.exists() and not refresh:
+        try:
+            return json.load(open(fcache, encoding='utf-8'))
+        except Exception:
+            pass
+    url = ('https://www.csindex.com.cn/csindex-home/perf/index-perf'
+           f'?indexCode={code}&startDate=20041231&endDate={date.today().strftime("%Y%m%d")}')
+    d = curl_json(url, timeout=45, retries=3)
+    rows = d.get('data') or []
+    if not rows:
+        raise SystemExit(f'中证指数接口未返回 {code} 的数据')
+    out = {'code': code, 'name': rows[-1].get('indexNameCn') or '',
+           'rows': [{'d': f"{r['tradeDate'][:4]}-{r['tradeDate'][4:6]}-{r['tradeDate'][6:8]}",
+                     'o': r.get('open'), 'c': r.get('close'), 'h': r.get('high'),
+                     'l': r.get('low'), 'pe': r.get('peg')} for r in rows]}
+    json.dump(out, open(fcache, 'w', encoding='utf-8'), ensure_ascii=False)
+    return out
+
+def build_index_model(data):
+    """三序列全区间对齐：指数 PE 官方始于 2011-06-28，故窗口自首个有效 PE 日起算。"""
+    rows = [r for r in data['rows']
+            if r.get('pe') and float(r['pe']) > 0
+            and all(r.get(k) is not None for k in ('o', 'c', 'h', 'l'))]
+    rows.sort(key=lambda r: r['d'])
+    if not rows:
+        raise SystemExit('指数行情或市盈率数据为空')
+    dates = [r['d'] for r in rows]
+    END = dates[-1]
+    OHLC = {r['d']: (float(r['o']), float(r['c']), float(r['h']), float(r['l'])) for r in rows}
+    pe = [round(float(r['pe']), 2) for r in rows]
+    # 指数无「每股」概念：由 PE = 点位 ÷ 每点归母净利润(TTM) 派生右2轴序列
+    eps_ttm = [round(float(r['c']) / float(r['pe']), 3) for r in rows]
+    quarters, by_q, cur = [], {}, None
+    for r in rows:
+        dd = date.fromisoformat(r['d'])
+        key = (dd.year, (dd.month - 1) // 3 + 1)
+        o, c, h, l = OHLC[r['d']]
+        if cur is None or cur['key'] != key:
+            if cur:
+                quarters.append(cur)
+            cur = {'key': key, 'o': o, 'c': c, 'h': h, 'l': l, 'first': r['d'], 'last': r['d']}
+        else:
+            cur['c'] = c; cur['h'] = max(cur['h'], h); cur['l'] = min(cur['l'], l); cur['last'] = r['d']
+        by_q.setdefault(key, []).append(float(r['c']) / float(r['pe']))
+    if cur:
+        quarters.append(cur)
+    bars, bar_labels = [], []
+    for y, q in sorted(by_q):
+        vv = by_q[(y, q)]
+        bars.append({'y': y, 'q': q, 'v': round(sum(vv) / len(vv), 3)})
+        bar_labels.append(f'{y}Q{q}')
+    return {'dates': dates, 'END': END, 'OHLC': OHLC, 'quarters': quarters,
+            'close_qfq': [OHLC[d][1] for d in dates], 'close_raw': [OHLC[d][1] for d in dates],
+            'pe': pe, 'eps_ttm': eps_ttm, 'bars': bars, 'bar_labels': bar_labels,
+            'n_split': 0, 'shares_tbl': [], 'name': data.get('name', ''), 'index_mode': True}
+
 # ---------------- 版面与标注算法 ----------------
 def nice_bounds_log(lo, hi, plot_h):
     ratio = hi / max(lo, 1e-9)
@@ -484,6 +546,19 @@ def ensure_echarts():
 def build_poster(m, code, suffix, custom_name=None, notes=None):
     dates = m['dates']; END = m['END']; pe = m['pe']; eps_ttm = m['eps_ttm']
     close_qfq = m['close_qfq']; OHLC = m['OHLC']; quarters = m['quarters']; bars = m['bars']
+    IDX = bool(m.get('index_mode'))
+    L = {
+        'price': '指数点位' if IDX else '前复权股价',
+        'price_unit': '点' if IDX else '元',
+        'pe': '指数滚动市盈率（TTM）' if IDX else '动态市盈率',
+        'bar': '指数每点归母净利润（TTM）' if IDX else '近四季平均每股归母净利润',
+        'bar_unit': '点' if IDX else '元',
+        'eps_short': '每点归母净利润 TTM' if IDX else '每股收益 TTM',
+        'bar_short': '每点盈利' if IDX else '四季均值 EPS',
+        'auto_q': '点位' if IDX else '股价',
+        'data_src': '中证指数有限公司（csindex.com.cn）指数表现与估值数据' if IDX
+                    else '腾讯财经日线、东方财富业绩报表与股本变动',
+    }
     Y0 = int(dates[0][:4]); YE = int(END[:4])
     yrs_total = YE - Y0 + 1
     span_years = (date.fromisoformat(END) - date.fromisoformat(dates[0])).days / 365.25
@@ -629,7 +704,7 @@ def build_poster(m, code, suffix, custom_name=None, notes=None):
         if not idxs: idxs = [0]
         ps = [pe[i] for i in idxs if pe[i] is not None]
         qs = [close_qfq[i] for i in idxs]
-        bs = [(bars_out[j][0], bars_out[j][2]) for j in range(len(bars_out)) if xa <= bars_out[j][0] < xb_]
+        bs = [(bars_out[j][0], bars_out[j][3]) for j in range(len(bars_out)) if xa <= bars_out[j][0] < xb_]
         st_year = Y0 + width * k
         en_year = min(YE, Y0 + width * (k + 1) - 1) if k < n_stages - 1 else YE
         if n_stages == 1:
@@ -717,15 +792,15 @@ def build_poster(m, code, suffix, custom_name=None, notes=None):
         if s_['pe_min'] is not None:
             auto_lines.append(f'PE {s_["pe_min"]:.2f}× – {s_["pe_max"]:.2f}×')
         else:
-            auto_lines.append('PE 亏损期（无动态市盈率）')
+            auto_lines.append('PE 缺失（无指数估值）' if IDX else 'PE 亏损期（无动态市盈率）')
         if s_['e0'] is not None and s_['e1'] is not None:
             mt = mult_text(s_['e0'], s_['e1'])
             suffix_mt = f'（<em>{mt}</em>）' if mt else ''
-            auto_lines.append(f'四季均值 EPS {fmt_num(s_["e0"], 2)}→{fmt_num(s_["e1"], 2)} 元{suffix_mt}')
+            auto_lines.append(f'{L["bar_short"]} {fmt_num(s_["e0"], 2)}→{fmt_num(s_["e1"], 2)} {L["bar_unit"]}{suffix_mt}')
         else:
-            auto_lines.append('四季均值 EPS —（季度数据不足）')
+            auto_lines.append(f'{L["bar_short"]} —（季度数据不足）')
         qmt = mult_text(s_['q0'], s_['q1'])
-        auto_lines.append(f'股价 {fmt_num(s_["q0"], 2)} → {fmt_num(s_["q1"], 2)} 元（<em>{qmt}</em>）')
+        auto_lines.append(f'{L["auto_q"]} {fmt_num(s_["q0"], 2)} → {fmt_num(s_["q1"], 2)} {L["price_unit"]}（<em>{qmt}</em>）')
         verdict = verdict_text(s_['dq'], s_['dpe'], s_['deps'])
         auto_lines.append(f'→ {verdict}')
 
@@ -921,24 +996,26 @@ def build_poster(m, code, suffix, custom_name=None, notes=None):
     eps_cagr = ((epsNv / eps0v) ** (1 / span_years) - 1) if (eps0v and epsNv and eps0v > 0 and epsNv > 0 and span_years > 0) else None
     pct = lambda v: f'{v * 100:+.1f}%' if v is not None else '—'
     name = custom_name or m.get('name') or code
-    title = f'{name}（{code}.{suffix}）{int(span_years)} 年周期复盘：利润台阶、股价与估值的非线性共振'
-    sub = (f'<b>{Y0}–{YE} 年实证：</b>近四季平均每股归母净利润（柱状）× 动态市盈率均值回归 × 等比前复权股价（季度 K 线）'
+    title = (f'{name}（{code}.{suffix}）{int(span_years)} 年周期复盘：'
+             + ('全 A 盈利、点位与估值的非线性共振' if IDX else '利润台阶、股价与估值的非线性共振'))
+    sub = (f'<b>{Y0}–{YE} 年实证：</b>{L["bar"]}（柱状）× {L["pe"]}均值回归 × {L["price"]}（季度 K 线）'
            f' ｜ 截至 <b>{END}</b> 收盘')
-    split_txt = f'含 {m["n_split"]} 次送转与分红再投' if m['n_split'] > 0 else '含分红再投'
+    split_txt = '' if IDX else (f'含 {m["n_split"]} 次送转与分红再投' if m['n_split'] > 0 else '含分红再投')
     ta = f'<b>核心启示：</b>利润决定长期方向，估值决定中途波动 ｜ {Y0}–{YE}：'
     parts = []
     if eps0v and epsNv is not None:
         if eps0v > 0 and epsNv > 0:
-            parts.append(f'每股收益 TTM <b>{eps0v:.3f} → {epsNv:.2f} 元</b>（年化 <b>{pct(eps_cagr)}</b>）')
+            parts.append(f'{L["eps_short"]} <b>{eps0v:.3f} → {epsNv:.2f} {L["bar_unit"]}</b>（年化 <b>{pct(eps_cagr)}</b>）')
         elif epsNv <= 0:
-            parts.append(f'每股收益 TTM <b>{eps0v:.3f} → {epsNv:.2f} 元</b>（<b>由盈转亏</b>）')
+            parts.append(f'{L["eps_short"]} <b>{eps0v:.3f} → {epsNv:.2f} {L["bar_unit"]}</b>（<b>由盈转亏</b>）')
         else:
-            parts.append(f'每股收益 TTM <b>{eps0v:.3f} → {epsNv:.2f} 元</b>')
+            parts.append(f'{L["eps_short"]} <b>{eps0v:.3f} → {epsNv:.2f} {L["bar_unit"]}</b>')
     if pe0v and peNv is not None:
-        parts.append(f'动态 PE <b>{pe0v:.2f}× → {peNv:.2f}×</b>（年化 {pct(pe_cagr)}）')
+        parts.append(f'PE <b>{pe0v:.2f}× → {peNv:.2f}×</b>（年化 {pct(pe_cagr)}）')
     elif pe0v and peNv is None and pe_last_v is not None:
-        parts.append(f'动态 PE <b>{pe0v:.2f}× → 亏损断线</b>（末值 {pe_last_v:.2f}× @ {pe_last_d[:7]}）')
-    parts.append(f'前复权股价 <b>{qfq0:.2f} → {qfqN:.2f} 元</b>（年化 <b>{pct(qfq_cagr)}</b>，{split_txt}）')
+        parts.append(f'PE <b>{pe0v:.2f}× → 亏损断线</b>（末值 {pe_last_v:.2f}× @ {pe_last_d[:7]}）')
+    qpart = f'{L["price"]} <b>{qfq0:.2f} → {qfqN:.2f} {L["price_unit"]}</b>（年化 <b>{pct(qfq_cagr)}</b>'
+    parts.append(qpart + (f'，{split_txt}）' if split_txt else '）'))
     takeaway = ta + '，'.join(parts)
 
     nb = len(bars_out)
@@ -947,11 +1024,19 @@ def build_poster(m, code, suffix, custom_name=None, notes=None):
         bars_txt = f'共 {nb} 根（{bar_range}）'
     else:
         bars_txt = '暂无可用季度（需连续四个季度财报）'
-    foot = ('注：三轴均为线性刻度、显示绝对数值、刻度为等差数值（等步长），三轴 0 轴对齐同一水平线；'
-            '固定映射：左轴＝前复权股价（黑色空心涨／黑色实心跌）、右1轴＝动态市盈率、右2轴＝近四季平均每股收益；'
-            f'x 轴按自然年等距排列、年份逆时针旋转 90°。动态市盈率＝总市值÷（最新已披露报告期归母净利润×4÷已过季度数）；'
-            '股价为等比前复权季度 K 线（阳线空心、阴线实心）；每股归母净利润柱＝当季及前三个季度单季每股收益的算术平均'
-            f'（≈滚动四季每股收益÷4），{bars_txt}。数据来源：腾讯财经日线、东方财富业绩报表与股本变动；仅作数据展示，不构成投资建议。')
+    if IDX:
+        foot = ('注：三轴均为线性刻度、显示绝对数值、刻度为等差数值（等步长），三轴 0 轴对齐同一水平线；'
+                f'固定映射：左轴＝{L["price"]}（黑色空心涨／黑色实心跌）、右1轴＝{L["pe"]}、右2轴＝{L["bar"]}；'
+                'x 轴按自然年等距排列、年份逆时针旋转 90°。中证全指基日 2004-12-31、基点 1000；'
+                '官方滚动市盈率（PE TTM）自 2011-06-28 起披露，故本图三序列均自该日起算（指数不复权）；'
+                '右2轴「每点归母净利润」由「当期收盘点位÷官方滚动市盈率」派生，等价于成分股 TTM 归母净利润÷指数除数，'
+                f'季度柱为当季日度均值，{bars_txt}。数据来源：{L["data_src"]}；仅作数据展示，不构成投资建议。')
+    else:
+        foot = ('注：三轴均为线性刻度、显示绝对数值、刻度为等差数值（等步长），三轴 0 轴对齐同一水平线；'
+                f'固定映射：左轴＝{L["price"]}（黑色空心涨／黑色实心跌）、右1轴＝{L["pe"]}、右2轴＝{L["bar"]}；'
+                f'x 轴按自然年等距排列、年份逆时针旋转 90°。动态市盈率＝总市值÷（最新已披露报告期归母净利润×4÷已过季度数）；'
+                '股价为等比前复权季度 K 线（阳线空心、阴线实心）；每股归母净利润柱＝当季及前三个季度单季每股收益的算术平均'
+                f'（≈滚动四季每股收益÷4），{bars_txt}。数据来源：{L["data_src"]}；仅作数据展示，不构成投资建议。')
 
     # ---- 三轴刻度与轴线 HTML 叠加 ----
     axis_html = []
@@ -1017,9 +1102,9 @@ h1{margin:0;text-align:center;font-size:27px;line-height:34px;font-weight:800;le
   <h1>__TITLE__</h1>
   <div class="sub">__SUB__</div>
   <div class="legend">
-    <span class="lg"><span class="kline"></span>前复权股价（季度 K 线，元，左轴·绝对坐标）</span>
-    <span class="lg"><i style="border-color:#2F6FB0"></i>动态市盈率（倍，右1轴·绝对坐标）</span>
-    <span class="lg"><span class="barsq"></span>近四季平均每股归母净利润（元，右2轴·绝对坐标）</span>
+    <span class="lg"><span class="kline"></span>__LEG_PRICE__（季度 K 线，__PRICE_UNIT__，左轴·绝对坐标）</span>
+    <span class="lg"><i style="border-color:#2F6FB0"></i>__LEG_PE__（倍，右1轴·绝对坐标）</span>
+    <span class="lg"><span class="barsq"></span>__LEG_BAR__（__BAR_UNIT__，右2轴·绝对坐标）</span>
   </div>
   <div class="chartWrap">
     <div id="chart"></div>
@@ -1137,6 +1222,9 @@ chart.setOption(option);
     html = (HTML.replace('__CSS__', CSS)
             .replace('__TITLE__', title)
             .replace('__SUB__', sub)
+            .replace('__LEG_PRICE__', L['price']).replace('__PRICE_UNIT__', L['price_unit'])
+            .replace('__LEG_PE__', L['pe'])
+            .replace('__LEG_BAR__', L['bar']).replace('__BAR_UNIT__', L['bar_unit'])
             .replace('__AXIS__', '\n    '.join(axis_html))
             .replace('__PILLS__', '\n    '.join(pills))
             .replace('__STARS__', '\n    '.join(stars_html))
@@ -1149,7 +1237,8 @@ chart.setOption(option);
             'pe_last_valid': ({'date': pe_last_d, 'value': pe_last_v} if pe_last_v is not None else None),
             'eps_ttm_now': epsNv, 'bars': nb, 'zero_y': round(ZERO_Y, 1), 'stages': [(s['st_year'], s['en_year']) for s in stage_meta],
             'title_has_pe': has_pe, 'css_h': PAGE_H, 'png_h': 2 * PAGE_H, 'has_neg': has_neg,
-            'axis_map': {'left': '前复权股价', 'right1': '动态市盈率', 'right2': '近四季平均每股归母净利润'},
+            'index_mode': IDX,
+            'axis_map': {'left': L['price'], 'right1': L['pe'], 'right2': L['bar']},
             'stars_in_blank': all(blank_flags),
             'ai_notes': {'used': notes_used > 0, 'stages_from_ai': notes_used},
             'stage_facts': stage_facts}
@@ -1193,11 +1282,18 @@ def main():
     ap.add_argument('--keep-html', action='store_true', help='保留中间 HTML（调试用）')
     ap.add_argument('--prepare', action='store_true', help='只抓数并输出阶段事实 JSON（不渲染），供 AI 研究后写 notes')
     ap.add_argument('--notes', default=None, help='AI 总结的 ★框文案 JSON 文件；字段 stages[].{from,sub,lines[]}')
+    ap.add_argument('--index', action='store_true', help='中证指数模式（如 000985 中证全指）：改用中证指数官方行情与 PE')
     args = ap.parse_args()
 
-    code, prefix, suffix = normalize_code(args.code)
-    data = get_data(code, prefix, suffix, refresh=args.refresh)
-    m = build_model(data)
+    if args.index:
+        code = re.search(r'(\d{6})', str(args.code)).group(1)
+        suffix = 'SH'
+        data = get_index_data(code, refresh=args.refresh)
+        m = build_index_model(data)
+    else:
+        code, prefix, suffix = normalize_code(args.code)
+        data = get_data(code, prefix, suffix, refresh=args.refresh)
+        m = build_model(data)
     notes = load_notes(args.notes) if args.notes else {}
     html, meta = build_poster(m, code, suffix, args.name, notes=notes)
 
@@ -1212,7 +1308,7 @@ def main():
 
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    work = CACHE_DIR / code
+    work = CACHE_DIR / (('IDX' if args.index else '') + code)
     work.mkdir(parents=True, exist_ok=True)
     html_path = work / f'poster_{code}.html'
     html_path.write_text(html, encoding='utf-8')

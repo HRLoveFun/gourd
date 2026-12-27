@@ -16,6 +16,10 @@
 
   > 仅用于核对 AI 撰写 ★ 观点时的归母净利润与营收口径（2026H1 营收 369.27 亿元、归母净利 25.27 亿元）。
 
+- 中证指数有限公司. "指数表现接口（index-perf）与中证全指指数（000985）估值指标文件." *中证指数有限公司*, 2026, www.csindex.com.cn/csindex-home/perf/index-perf 与 oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/indicator/000985indicator.xls。访问日期 2026年12月28日。
+
+  > 指数模式 `--index` 的日度 OHLC 与滚动市盈率（`peg` 字段，经沪深300 与中证全指估值页交叉核验为 PE TTM）来源；官方 PE 自 2011-06-28 起披露。
+
 - HRLoveFun. *gourd*. 2026, github.com/HRLoveFun/gourd。访问日期 2026年12月26日。
 
   > 本仓库的模板目录结构、九节骨架、`references/SOURCES.md` healthcheck 约定与 lint 规则来源。
@@ -29,8 +33,11 @@
 - 数据接口未提供现成的「动态市盈率」「近四季平均每股收益」「等比前复权」序列：均由脚本按「总市值 ÷ 最新报告期归母净利年化」「单季每股收益 4 季滚动均值」「后复权 × 缩放因子」自行计算，口径写在 SKILL.md。
 - ECharts 原生 `candlestick` 与普通 `bar` 在单隐藏 value 轴 + 自绘刻度方案下不能满足「0 轴对齐 + 极端负值 + 像素级避让」，改用 custom series 手绘 K 线与柱。
 - ★ 核心观点文案不来自接口，而由宿主 Agent 联网检索后经 `notes.json` 注入；这是流程设计而非数据源。
+- 指数模式右2轴「每点归母净利润（TTM）」＝收盘点位 ÷ 官方 PE TTM，季度柱为当季日度均值：指数无「每股」概念，此为自拟派生口径，不来自中证指数官方字段；窗口起于首个有效 PE 日（2011-06-28）以保证三序列全区间有数据。
 
 ## 修订记录
+
+**1.10.0（2026-12-28）**：新增 `--index` 中证指数模式（中证指数官方行情＋PE TTM，派生「每点归母净利润」），文案/图例/脚注随模式切换；修复 `stage_meta` 误取 `bars_out[2]`（0 基线 T 值）导致 `eps_avg_*` 与自动文案恒为 0 的回归；画布定稿为 1600×900 → 3200×1800。
 
 **1.9.0（2026-12-26）**：移植自 `~/.workbuddy/skills/stock-cycle/`，整理成 gourd 约定目录：`SKILL.md`（九节骨架 + 定稿版式/口径）+ `scripts/stock_cycle.py` + `references/SOURCES.md`。相比本地版：去掉随包 `assets/echarts.min.js`（1MB）改按需下载到 `.cache/`；把原 `format-spec.md` 的有效规范并回 SKILL.md；脚本加入 `ensure_echarts()` 兜底。
 
@@ -50,8 +57,8 @@
 
 ```yaml
 review_every_days: 30
-last_reviewed: 2026-12-26
-version: 1.9.0
+last_reviewed: 2026-12-28
+version: 1.10.0
 
 # 仓库约定与脚本自身（改约定或脚本后需重核 SKILL.md 是否一致）
 anchor_path: template/SKILL.md
@@ -65,5 +72,6 @@ anchor_cmd: command -v curl
 probe: 腾讯 fqkline / newfqkline 是否仍返回 day/hfqday 数组，proxy.finance.qq.com 与 web.ifzq.gtimg.cn 是否仍可用
 probe: 东财 RPT_LICO_FN_CPD（SECURITY_CODE 过滤、REPORTDATE 排序）与 RPT_F10_EH_EQUITY（SECUCODE 过滤、END_DATE 排序）接口字段是否仍为 PARENT_NETPROFIT / TOTAL_SHARES
 probe: ECharts 5.5.1 的 jsDelivr / unpkg / cdnjs 地址是否仍可下载到 >400KB 的 echarts.min.js
-probe: 版式约束是否仍定稿：2000-01-01 起、左轴股价/右1轴PE/右2轴EPS、三轴线性等差刻度且0轴对齐、涨黑空心/跌黑实心、★框透明无框、极值纯数字
+probe: 中证指数 index-perf?indexCode=000985 是否仍返回 OHLC 与 peg（PE TTM）字段
+probe: 版式约束是否仍定稿：个股 2000-01-01 起、左轴股价/右1轴PE/右2轴EPS、三轴线性等差刻度且0轴对齐、涨黑空心/跌黑实心、★框透明无框、极值纯数字；指数模式 --index 自 2011-06-28 起、左轴点位/右1轴PE TTM/右2轴每点盈利
 ```
