@@ -37,6 +37,8 @@
 
 ## 修订记录
 
+**1.11.0（2026-12-28）**：极值数字标签改由 Python 生成 `.xlabel` HTML 元素并加入 4px 占用图避让算法，解决股价高点与 PE 高点在泡沫顶部重合压字（如中证全指 2015 年 `8018.94` 与 `31.64` 仅差 0.7px）；保持高点在上、低点在下，输出 `ext_labels_no_overlap` 与 `ext_labels` 供校验。
+
 **1.10.0（2026-12-28）**：新增 `--index` 中证指数模式（中证指数官方行情＋PE TTM，派生「每点归母净利润」），文案/图例/脚注随模式切换；修复 `stage_meta` 误取 `bars_out[2]`（0 基线 T 值）导致 `eps_avg_*` 与自动文案恒为 0 的回归；画布定稿为 1600×900 → 3200×1800。
 
 **1.9.0（2026-12-26）**：移植自 `~/.workbuddy/skills/stock-cycle/`，整理成 gourd 约定目录：`SKILL.md`（九节骨架 + 定稿版式/口径）+ `scripts/stock_cycle.py` + `references/SOURCES.md`。相比本地版：去掉随包 `assets/echarts.min.js`（1MB）改按需下载到 `.cache/`；把原 `format-spec.md` 的有效规范并回 SKILL.md；脚本加入 `ensure_echarts()` 兜底。
@@ -58,7 +60,7 @@
 ```yaml
 review_every_days: 30
 last_reviewed: 2026-12-28
-version: 1.10.0
+version: 1.11.0
 
 # 仓库约定与脚本自身（改约定或脚本后需重核 SKILL.md 是否一致）
 anchor_path: template/SKILL.md
@@ -73,5 +75,5 @@ probe: 腾讯 fqkline / newfqkline 是否仍返回 day/hfqday 数组，proxy.fin
 probe: 东财 RPT_LICO_FN_CPD（SECURITY_CODE 过滤、REPORTDATE 排序）与 RPT_F10_EH_EQUITY（SECUCODE 过滤、END_DATE 排序）接口字段是否仍为 PARENT_NETPROFIT / TOTAL_SHARES
 probe: ECharts 5.5.1 的 jsDelivr / unpkg / cdnjs 地址是否仍可下载到 >400KB 的 echarts.min.js
 probe: 中证指数 index-perf?indexCode=000985 是否仍返回 OHLC 与 peg（PE TTM）字段
-probe: 版式约束是否仍定稿：个股 2000-01-01 起、左轴股价/右1轴PE/右2轴EPS、三轴线性等差刻度且0轴对齐、涨黑空心/跌黑实心、★框透明无框、极值纯数字；指数模式 --index 自 2011-06-28 起、左轴点位/右1轴PE TTM/右2轴每点盈利
+probe: 版式约束是否仍定稿：个股 2000-01-01 起、左轴股价/右1轴PE/右2轴EPS、三轴线性等差刻度且0轴对齐、涨黑空心/跌黑实心、★框透明无框、极值纯数字且高点上/低点下/互不重叠；指数模式 --index 自 2011-06-28 起、左轴点位/右1轴PE TTM/右2轴每点盈利
 ```

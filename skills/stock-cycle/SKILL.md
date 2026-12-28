@@ -2,7 +2,7 @@
 name: stock-cycle
 description: 输入 6 位 A 股代码（指数加 `--index`，如 000985 中证全指），生成一张「周期复盘」信息图 PNG：自动抓取行情/财报/股本或中证指数官方行情与 PE，让 AI Agent 联网检索各阶段重大事件并总结 ★ 核心观点，输出 3200×1800 的图——左轴前复权股价/指数点位（季度 K 线，黑色空心涨/实心跌）、右1轴动态市盈率、右2轴近四季平均每股归母净利润/指数每点盈利柱，三轴线性等差刻度且 0 轴对齐，带阶段色带、极值数字标注、底部结论条与脚注。当用户说「用 stock-cycle 画 600519」「用 stock-cycle 画中证全A」「给 000858 做个周期复盘图」「画个股估值与盈利复盘长图」时使用。不适用于港股/美股/ETF/可转债，也不适用于只要行情数字、纯技术分析或短线择时。
 metadata:
-  version: "1.10.0"
+  version: "1.11.0"
 ---
 
 # stock-cycle
@@ -71,7 +71,7 @@ stock-cycle/
 | 产出 | 位置 | 说明 |
 | --- | --- | --- |
 | PNG | `<out>/{名称}_周期复盘_三序列单图_{起}-{止}.png` | 白底 1600×900 CSS px ×2 = 3200×1800，约 250–650 KB |
-| 元数据 JSON | stdout | `title/start/end/span_years/pe_now/pe_med/pe_last_valid/eps_ttm_now/bars/zero_y/axis_map/stars_in_blank/ai_notes/stage_facts/png` |
+| 元数据 JSON | stdout | `title/start/end/span_years/pe_now/pe_med/pe_last_valid/eps_ttm_now/bars/zero_y/axis_map/stars_in_blank/ext_labels_no_overlap/ext_labels/ai_notes/stage_facts/png` |
 | 阶段事实 | `--prepare` 的 stdout | `stages[]`：`from,to,pe_min,pe_max,pe_start,pe_end,price_start,price_end,price_change_pct,eps_avg_start,eps_avg_end,eps_avg_change_pct,verdict,auto_sub,auto_lines` |
 
 退出码：0 成功 / 非 0 报错并打印原因（参数错误、无行情、无 Chrome、notes 文件缺失等）。
@@ -114,7 +114,7 @@ Agent 加载本技能后按四步走，不要跳步：
 
 1. **取数**：运行 `--prepare`，拿到 `stages[]`。
 2. **研究**：按阶段用 `WebSearch`（`mode: "deep"` 一句话意图即可）检索宏观/行业周期、公司事件、政策监管、业绩拐点；产出 `notes.json`（副标题 + 4–5 行观点 + 末行 `→ 结论` + `sources`）。
-3. **渲染**：`--notes` 注入出图；核对返回 JSON 的 `ai_notes.stages_from_ai` 是否等于 notes 覆盖段数、`stars_in_blank` 是否为 `true`。
+3. **渲染**：`--notes` 注入出图；核对返回 JSON 的 `ai_notes.stages_from_ai` 是否等于 notes 覆盖段数、`stars_in_blank` 与 `ext_labels_no_overlap` 是否均为 `true`。
 4. **交付**：附上 PNG、关键数字、每阶段一句观点依据 + 来源（标题/媒体或机构/日期/链接）。
 
 ### 定稿版式与口径（改脚本前必读）
@@ -127,14 +127,14 @@ Agent 加载本技能后按四步走，不要跳步：
 - **动态市盈率**：总市值（不复权收盘 × 当期总股本）÷（最新已披露报告期归母净利润 × 4 ÷ 已过季度数）；归母净利润 ≤0 → `pe=None` 断线。2009 年及以前东财 `NOTICE_DATE` 有整年偏移：用报告期后 5–135 天判断有效性，否则按法定披露截止日对齐。
 - **近四季平均每股归母净利润（柱）**：单季归母净利（本期累计 − 上期累计）÷ 期末总股本，连续 4 个季度取算术平均（≈TTM÷4），每季度一根；严格连续 4 季才生成柱（茅台首柱 2002Q4）。柱用 `renderBar` 自绘，从 0 基线画到柱端。
 - **★ 核心观点框**：透明底、无边框（`background:transparent;border:none`），仅文字；4px 栅格占用图把 PE 折线、K 线、EPS 柱、文字标签、PE 中位线、0 轴、阶段分界线全部栅格化，在所属阶段带内按多档字号（11.0→9.2px）搜索**占用总和为 0** 的矩形，零重叠放置；`TOP_PAD=150` 预留顶部空白带。极端密集才退化为最小占用并把 `stars_in_blank` 置 `false`。
-- **极值标注**：PE 最高/最低、股价最高（盘中最高价）**只写纯数字**（如 `106.21`、`9.97`），不带文字与日期；**高点标签置上方 `top`、低点标签置下方 `bottom`**；标签框计入障碍框，★ 框避让。
+- **极值标注（v1.11 零重叠避让）**：PE 最高/最低、股价最高（盘中最高价）**只写纯数字**（如 `106.21`、`9.97`），不带文字与日期；**高点标签在上方、低点标签在下方**。ECharts 圆点不挂 label，数字由 Python 生成 `.xlabel` HTML 绝对定位元素；4px 占用图先栅格化墨迹，再按「股价高点 → PE 高点 → PE 低点」顺序，在所属上/下方搜索与已放极值标签及 PE 中位标签**零重叠**、尽量避开曲线、不越出主图的候选位置（横向错开或纵向叠放）。最终矩形写回障碍框供 ★ 框避让，`meta.ext_labels_no_overlap=true` 为交付校验项。
 - **图例与脚注**：图例三行写明「前复权股价（季度 K 线，元，左轴·绝对坐标）｜动态市盈率（倍，右1轴·绝对坐标）｜近四季平均每股归母净利润（元，右2轴·绝对坐标）」；脚注写明三轴线性等差、0 轴对齐、x 轴自然年等距且年份逆时针 90°、PE/柱口径、柱数与区间、数据来源与免责声明。
 - **底部核心启示条**：PE 与 EPS 用 TTM/年化口径做长期分解（不把单季柱和 TTM 混在一起）；亏损股 PE 写「亏损断线（末值 x× @ YYYY-MM）」，EPS 转亏写「由盈转亏」。
 - **指数模式（`--index`，v1.10）**：数据源换为中证指数官方 `csindex.com.cn/csindex-home/perf/index-perf`（日度 OHLC + 字段 `peg`＝官方 PE TTM），全历史一次取回、缓存 `.cache/IDX<code>/raw.json`。三轴映射自动切换为「左轴＝指数点位（不复权季度 K 线）／右1轴＝指数滚动市盈率（TTM）／右2轴＝指数每点归母净利润（TTM）＝点位÷PE，季度柱取当季日度均值」；官方 PE 自 2011-06-28 起披露，故窗口自首个有效 PE 日起算，保证三序列全区间有数据（中证全指 000985 即 2011-06-28 起）。图例、脚注、轴标签与极值标注随模式切换文案；★ 零重叠避让与线性共零轴算法不变。不加 `--index` 时 `000985` 会被当成深市个股「大庆华科」。
 
 ## 注意事项
 
-- **改脚本/版式前先读本文件「定稿版式与口径」**，不要把已经定稿的约束改回去：三轴 0 轴对齐、线性等差刻度、左轴外侧标签、黑色 K 线、★ 框无边框透明、极值纯数字 + 高点上/低点下。
+- **改脚本/版式前先读本文件「定稿版式与口径」**，不要把已经定稿的约束改回去：三轴 0 轴对齐、线性等差刻度、左轴外侧标签、黑色 K 线、★ 框无边框透明、极值纯数字 + 高点上/低点下 + 极值标签互不重叠。
 - **数据坑**：腾讯不复权偶缺单日（如 2007-09-04）/ 仅最新一日不复权：日期取两者并集，缺行用最近复权因子补齐；腾讯前复权减法口径不可用；`web.ifzq.gtimg.cn` 高频会被 WAF 限流，主用 `proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get` 每页 640 向前翻页，备用域名兜底；东财 `RPT_F10_EH_EQUITY` 排序字段是 `END_DATE`；东财 `RPT_LICO_FN_CPD` 2009 年前公告日偏移。
 - **实现坑**：ECharts 原生 `candlestick` 在 value x 轴下 `encode` 不稳，K 线与柱都必须 custom series（`renderItem`），且 `yAxisIndex` 指向隐藏 value 轴；数据存 T 值，像素还原必须 `PLOT_B - T`（误用 `ZERO_Y - T` 会在负 EPS 时整体下移 `H_NEG` 并把 ★ 框压到图形）；PE 中位标签文字必须用原始 PE 值 `D.medVal`，不是 T 值。
 - **阶段年份变化后 notes 要重写**：`--notes` 按 `from` 年匹配阶段，窗口截断或阶段重划会改变起始年，旧 notes 失配会回落自动文案。

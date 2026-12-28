@@ -744,44 +744,162 @@ def build_poster(m, code, suffix, custom_name=None, notes=None):
         sub = (note_of(s).get('sub') or '').strip() or pill_sub(s['dq'], s['dpe'], s['deps'])
         pills.append(f'<div class="pill" style="left:{left:.1f}px"><b>{title}</b><span>{sub}</span></div>')
 
-    # ---- 极值标注（先算，用于避让障碍） ----
+    # ---- 4px 占用图：先画墨迹，用于极值标签避让与 ★ 框零重叠搜索 ----
+    pe_med = st.median(pe_vals) if has_pe else None
+    CELL = 4
+    NC = int(math.ceil(PLOT_W / CELL)); NR = int(math.ceil(PLOT_H / CELL))
+    occ = [[0] * NC for _ in range(NR)]
+    def mark_rect(x0, y0_, x1, y1):
+        c0 = max(0, int((x0 - GL) / CELL)); c1 = min(NC - 1, int((x1 - GL) / CELL))
+        r0 = max(0, int((y0_ - GT) / CELL)); r1 = min(NR - 1, int((y1 - GT) / CELL))
+        for rr in range(r0, r1 + 1):
+            for cc in range(c0, c1 + 1):
+                occ[rr][cc] = 1
+    def mark_line_seg(x0, y0_, x1, y1, r=0):
+        steps = max(1, int(max(abs(x1 - x0), abs(y1 - y0_)) / 2))
+        for t in range(steps + 1):
+            f = t / steps
+            xx = x0 + (x1 - x0) * f; yy = y0_ + (y1 - y0_) * f
+            c_ = int((xx - GL) / CELL); r_ = int((yy - GT) / CELL)
+            for dr in range(-r, r + 1):
+                for dc in range(-r, r + 1):
+                    if 0 <= r_ + dr < NR and 0 <= c_ + dc < NC:
+                        occ[r_ + dr][c_ + dc] = 1
+
+    # PE 折线墨迹
+    prev = None
+    for i, d in enumerate(dates):
+        if pe[i] is None:
+            prev = None; continue
+        pt = (xpx(XC[d]), y_pe(pe[i]))
+        if prev: mark_line_seg(prev[0], prev[1], pt[0], pt[1])
+        prev = pt
+    # 季度 K 线墨迹（candles 存的是 T 值，像素 y = PLOT_B - T，切勿再过 y_price）
+    for qx, o, c_, l_, h_ in candles:
+        xx = xpx(qx)
+        yo, yc, yl, yh = PLOT_B - o, PLOT_B - c_, PLOT_B - l_, PLOT_B - h_
+        mark_rect(xx - 1, min(yh, yl), xx + 1, max(yh, yl))
+        mark_rect(xx - 3.4, min(yo, yc), xx + 3.4, max(yo, yc))
+    # 柱状墨迹（0 基线到柱端；0 越界时夹到图内）
+    for qx, tb_, _, _v in bars_out:
+        xx = xpx(qx)
+        y0b = min(max(PLOT_B - tb_, GT), PLOT_B)
+        y1b = PLOT_B - tb_
+        mark_rect(xx - 3, min(y0b, y1b), xx + 3, max(y0b, y1b))
+    if pe_med:
+        mark_rect(GL, y_pe(pe_med) - 2, GL + PLOT_W, y_pe(pe_med) + 2)
+    mark_rect(GL, ZERO_Y - 2, GL + PLOT_W, ZERO_Y + 2)
+    for b_ in bnds:
+        mark_rect(xpx(b_) - 2, GT, xpx(b_) + 2, PLOT_B)
+
+    def dilate(src, k):
+        if k <= 0: return src
+        out = [row[:] for row in src]
+        for r in range(NR):
+            for c in range(NC):
+                if src[r][c]:
+                    for dr in range(-k, k + 1):
+                        rr = r + dr
+                        if 0 <= rr < NR:
+                            for dc in range(-k, k + 1):
+                                cc = c + dc
+                                if 0 <= cc < NC:
+                                    out[rr][cc] = 1
+        return out
+    def integral(src):
+        M = [[0] * (NC + 1) for _ in range(NR + 1)]
+        for r in range(NR):
+            row = 0
+            for c in range(NC):
+                row += src[r][c]
+                M[r + 1][c + 1] = M[r][c + 1] + row
+        return M
+    def rect_sum(M, c0, r0, c1, r1):
+        return M[r1 + 1][c1 + 1] - M[r0][c1 + 1] - M[r1 + 1][c0] + M[r0][c0]
+    S_INK = integral(dilate(occ, 1))
+
+    # ---- 极值标注：HTML 精确排版 + 自动避让，股价与 PE 极值数字标签互不重叠 ----
     pe_med = st.median(pe_vals) if has_pe else None
     mp_pe = []
     obstacles = []   # (x0,x1,y0,y1) 文字标签矩形
-    def push_label_obstacle(text, x, y, pos, fs=11.5):
-        w = text_px(text, fs) + 14
-        h = fs + 9
-        if pos == 'top':   rect = (x - w / 2, x + w / 2, y - 9 - h, y - 9)
-        elif pos == 'bottom': rect = (x - w / 2, x + w / 2, y + 9, y + 9 + h)
-        elif pos == 'right': rect = (x + 9, x + 9 + w, y - h / 2, y + h / 2)
-        elif pos == 'left': rect = (x - 9 - w, x - 9, y - h / 2, y + h / 2)
-        else: rect = (x - w / 2, x + w / 2, y - h / 2, y + h / 2)
-        obstacles.append(rect)
-
-    if has_pe:
-        i_max = max(range(len(dates)), key=lambda i: pe[i] if pe[i] is not None else -1)
-        i_min = min(range(len(dates)), key=lambda i: pe[i] if pe[i] is not None else 1e18)
-        x_max = xpx(XC[dates[i_max]]); x_min = xpx(XC[dates[i_min]])
-        pos_max = 'top'      # 高点标签在上方
-        pos_min = 'bottom'   # 低点标签在下方
-        txt_max = f'{pe[i_max]:.2f}'
-        txt_min = f'{pe[i_min]:.2f}'
-        mp_pe.append({'coord': [XC[dates[i_max]], round(T_pe(pe[i_max]), 3)], 'label': {'formatter': txt_max, 'position': pos_max, 'color': '#1f5fa8'}})
-        mp_pe.append({'coord': [XC[dates[i_min]], round(T_pe(pe[i_min]), 3)], 'label': {'formatter': txt_min, 'position': pos_min, 'color': '#1f5fa8'}})
-        push_label_obstacle(txt_max, x_max, y_pe(pe[i_max]), pos_max)
-        push_label_obstacle(txt_min, x_min, y_pe(pe[i_min]), pos_min)
-
-    hi_v = max((OHLC[d][2], d) for d in dates)
-    x_hi = xpx(XC[hi_v[1]])
-    pos_hi = 'top'       # 股价高点标签在上方
-    txt_hi = f'{hi_v[0]:.2f}'
-    mp_price = [{'coord': [XC[hi_v[1]], round(T_price(hi_v[0]), 3)], 'label': {'formatter': txt_hi, 'position': pos_hi, 'color': '#15212e'}}]
-    push_label_obstacle(txt_hi, x_hi, y_price(hi_v[0]), pos_hi)
+    ext_labels = []
+    ext_rects = []
 
     if pe_med:
         _mtxt = f'PE 中位 {pe_med:.2f}×'
         _mw = text_px(_mtxt, 11.5) + 14
-        obstacles.append((GL - 2, GL + _mw + 12, y_pe(pe_med) - 32, y_pe(pe_med) + 4))
+        obstacles.append((GL + 4, GL + _mw + 16, y_pe(pe_med) - 32, y_pe(pe_med) + 4))
+
+    def rect_overlap(a, b, pad=3):
+        return not (a[1] + pad <= b[0] or b[1] + pad <= a[0] or a[3] + pad <= b[2] or b[3] + pad <= a[2])
+
+    def ink_cost(rect):
+        c0 = max(0, int((rect[0] - GL) / CELL)); c1 = min(NC - 1, int((rect[1] - GL) / CELL))
+        r0 = max(0, int((rect[2] - GT) / CELL)); r1 = min(NR - 1, int((rect[3] - GT) / CELL))
+        if c1 < c0 or r1 < r0: return 9999
+        return rect_sum(S_INK, c0, r0, c1, r1)
+
+    def place_extreme(text, x, y, side, color):
+        """在指定上/下方寻找与已放置标签、PE 中位标签零重叠且尽量避开曲线墨迹的位置。"""
+        w = text_px(text, 11.5) + 16   # 11.5px 粗体数字 + 12px 内边距 + 安全余量
+        h = 20
+        dx_opts = [0, w / 2 + 12, -(w / 2 + 12), w + 16, -(w + 16), 10, -10,
+                   1.5 * w + 20, -(1.5 * w + 20), 2 * w + 24, -(2 * w + 24)]
+        cands = []
+        for rank, dx in enumerate(dx_opts):
+            for vstep in (0, 1, 2, 3):
+                dy = (-(h + 4) * vstep) if side == 'top' else ((h + 4) * vstep)
+                cx0 = x + dx - w / 2
+                cy0 = (y - 9 - h + dy) if side == 'top' else (y + 9 + dy)
+                cands.append((rank + vstep * 2.0, cx0, cy0))
+        # 保底：同高左右贴放（仍保持高点在上、低点在下）
+        for rank, dx in enumerate((w / 2 + 12, -(w / 2 + 12), w + 18, -(w + 18))):
+            cy0 = (y - h - 6) if side == 'top' else (y + 6)
+            cx0 = x + dx if dx > 0 else x + dx - w
+            cands.append((20 + rank, cx0, cy0))
+        best = None
+        for rank, cx0, cy0 in cands:
+            rect = (cx0, cx0 + w, cy0, cy0 + h)
+            # 不越出主图范围
+            if rect[0] < GL + 2 or rect[1] > GL + PLOT_W - 2: continue
+            if rect[2] < GT + 2 or rect[3] > PLOT_B - 2: continue
+            # 与已有极值标签、PE 中位标签零重叠
+            if any(rect_overlap(rect, o, pad=4) for o in obstacles): continue
+            score = (ink_cost(rect), rank)
+            if best is None or score < best[0]:
+                best = (score, rect)
+        if best is None:
+            # 极端拥挤时放宽墨迹与边界，但仍保证极值标签之间零重叠
+            for rank, cx0, cy0 in cands:
+                rect = (cx0, cx0 + w, cy0, cy0 + h)
+                if any(rect_overlap(rect, o, pad=3) for o in obstacles): continue
+                score = (max(0, GL + 2 - rect[0]) + max(0, rect[1] - (GL + PLOT_W - 2))
+                         + max(0, GT + 2 - rect[2]) + max(0, rect[3] - (PLOT_B - 2)), rank)
+                if best is None or score < best[0]:
+                    best = (score, rect)
+        if best is None: return
+        x0, x1, y0, y1 = best[1]
+        ext_labels.append(f'<div class="xlabel" style="left:{x0:.1f}px;top:{y0:.1f}px;color:{color}">{text}</div>')
+        ext_rects.append((x0, x1, y0, y1))
+        obstacles.append((x0 - 2, x1 + 2, y0 - 2, y1 + 2))
+        mark_rect(x0 - 2, y0 - 2, x1 + 2, y1 + 2)
+
+    # 先放股价高点与 PE 高点（二者最易撞在同一轮泡沫顶部），再放 PE 低点
+    hi_v = max((OHLC[d][2], d) for d in dates)
+    txt_hi = f'{hi_v[0]:.2f}'
+    x_hi = xpx(XC[hi_v[1]])
+    mp_price = [{'coord': [XC[hi_v[1]], round(T_price(hi_v[0]), 3)], 'label': {'show': False}}]
+    place_extreme(txt_hi, x_hi, y_price(hi_v[0]), 'top', '#15212e')
+
+    if has_pe:
+        i_max = max(range(len(dates)), key=lambda i: pe[i] if pe[i] is not None else -1)
+        i_min = min(range(len(dates)), key=lambda i: pe[i] if pe[i] is not None else 1e18)
+        txt_max = f'{pe[i_max]:.2f}'
+        txt_min = f'{pe[i_min]:.2f}'
+        mp_pe.append({'coord': [XC[dates[i_max]], round(T_pe(pe[i_max]), 3)], 'label': {'show': False}})
+        mp_pe.append({'coord': [XC[dates[i_min]], round(T_pe(pe[i_min]), 3)], 'label': {'show': False}})
+        place_extreme(txt_max, xpx(XC[dates[i_max]]), y_pe(pe[i_max]), 'top', '#1f5fa8')
+        place_extreme(txt_min, xpx(XC[dates[i_min]]), y_pe(pe[i_min]), 'bottom', '#1f5fa8')
 
     # ---- 星标文案：自动计算为底稿，notes（AI 总结）可整段覆盖 ----
     stars = []
@@ -831,80 +949,8 @@ def build_poster(m, code, suffix, custom_name=None, notes=None):
         })
 
     # ---- ★ 框：只放在对应阶段带内的「空白区」，与三条曲线/K线/柱/文字标签零重叠 ----
-    CELL = 4
-    NC = int(math.ceil(PLOT_W / CELL)); NR = int(math.ceil(PLOT_H / CELL))
-    occ = [[0] * NC for _ in range(NR)]
-    def mark_rect(x0, y0_, x1, y1):
-        c0 = max(0, int((x0 - GL) / CELL)); c1 = min(NC - 1, int((x1 - GL) / CELL))
-        r0 = max(0, int((y0_ - GT) / CELL)); r1 = min(NR - 1, int((y1 - GT) / CELL))
-        for rr in range(r0, r1 + 1):
-            for cc in range(c0, c1 + 1):
-                occ[rr][cc] = 1
-    def mark_line_seg(x0, y0_, x1, y1, r=0):
-        steps = max(1, int(max(abs(x1 - x0), abs(y1 - y0_)) / 2))
-        for t in range(steps + 1):
-            f = t / steps
-            xx = x0 + (x1 - x0) * f; yy = y0_ + (y1 - y0_) * f
-            c_ = int((xx - GL) / CELL); r_ = int((yy - GT) / CELL)
-            for dr in range(-r, r + 1):
-                for dc in range(-r, r + 1):
-                    if 0 <= r_ + dr < NR and 0 <= c_ + dc < NC:
-                        occ[r_ + dr][c_ + dc] = 1
-
-    # PE 折线墨迹
-    prev = None
-    for i, d in enumerate(dates):
-        if pe[i] is None:
-            prev = None; continue
-        pt = (xpx(XC[d]), y_pe(pe[i]))
-        if prev: mark_line_seg(prev[0], prev[1], pt[0], pt[1])
-        prev = pt
-    # 季度 K 线墨迹（candles 存的是 T 值，像素 y = PLOT_B - T，切勿再过 y_price）
-    for qx, o, c_, l_, h_ in candles:
-        xx = xpx(qx)
-        yo, yc, yl, yh = PLOT_B - o, PLOT_B - c_, PLOT_B - l_, PLOT_B - h_
-        mark_rect(xx - 1, min(yh, yl), xx + 1, max(yh, yl))
-        mark_rect(xx - 3.4, min(yo, yc), xx + 3.4, max(yo, yc))
-    # 柱状墨迹（0 基线到柱端；0 越界时夹到图内）
-    for qx, tb_, _, _v in bars_out:
-        xx = xpx(qx)
-        y0b = min(max(PLOT_B - tb_, GT), PLOT_B)
-        y1b = PLOT_B - tb_
-        mark_rect(xx - 3, min(y0b, y1b), xx + 3, max(y0b, y1b))
-    # 文字标签、PE 中位线、共用 0 轴、阶段分界虚线
     for ox0, ox1, oy0, oy1 in obstacles:
         mark_rect(ox0, oy0, ox1, oy1)
-    if pe_med:
-        mark_rect(GL, y_pe(pe_med) - 2, GL + PLOT_W, y_pe(pe_med) + 2)
-    mark_rect(GL, ZERO_Y - 2, GL + PLOT_W, ZERO_Y + 2)
-    for b_ in bnds:
-        mark_rect(xpx(b_) - 2, GT, xpx(b_) + 2, PLOT_B)
-
-    def dilate(src, k):
-        if k <= 0: return src
-        out = [row[:] for row in src]
-        for r in range(NR):
-            for c in range(NC):
-                if src[r][c]:
-                    for dr in range(-k, k + 1):
-                        rr = r + dr
-                        if 0 <= rr < NR:
-                            for dc in range(-k, k + 1):
-                                cc = c + dc
-                                if 0 <= cc < NC:
-                                    out[rr][cc] = 1
-        return out
-
-    def integral(src):
-        S = [[0] * (NC + 1) for _ in range(NR + 1)]
-        for r in range(NR):
-            row = 0
-            for c in range(NC):
-                row += src[r][c]
-                S[r + 1][c + 1] = S[r][c + 1] + row
-        return S
-    def rect_sum(S, c0, r0, c1, r1):
-        return S[r1 + 1][c1 + 1] - S[r0][c1 + 1] - S[r1 + 1][c0] + S[r0][c0]
 
     def box_size_for(lines, fs=11.0, lh=1.5, max_w=250, min_w=170):
         maxw = max(text_px(re.sub(r'<[^>]+>', '', ln), fs) for ln in lines)
@@ -1087,6 +1133,7 @@ h1{margin:0;text-align:center;font-size:27px;line-height:34px;font-weight:800;le
 .pill{position:absolute;top:44px;background:#e7eff9;border:1px solid #c3d4e8;border-radius:5px;padding:2px 8px 2px;line-height:1.26;color:#1e3a5f;white-space:nowrap;z-index:9}
 .pill b{display:block;font-size:12px;font-weight:700}
 .pill span{font-size:10.5px;color:#3f5470}
+.xlabel{position:absolute;font-size:11.5px;font-weight:700;line-height:14px;padding:3px 6px;border-radius:4px;background:rgba(255,255,255,.92);white-space:nowrap;z-index:8;font-variant-numeric:tabular-nums}
 .star{position:absolute;background:transparent;border:none;border-radius:6px;padding:5px 8px 5px;color:#26303b;z-index:9}
 .star b{display:block;color:#1b4f8a;font-size:12px;font-weight:700;margin-bottom:1px}
 .star em{font-style:normal;font-weight:700;color:#15212e}
@@ -1109,6 +1156,7 @@ h1{margin:0;text-align:center;font-size:27px;line-height:34px;font-weight:800;le
   <div class="chartWrap">
     <div id="chart"></div>
     __AXIS__
+    __EXTLABELS__
     __PILLS__
     __STARS__
   </div>
@@ -1128,8 +1176,8 @@ var chart = echarts.init(document.getElementById('chart'), null, {renderer: 'can
 var BLUE = '#2F6FB0', INK = '#111111', BAR = '#5b7fa6', AX = D.axis;
 
 function lbl(o) {
-  return {show: true, formatter: o.formatter, position: o.position, color: o.color, fontSize: 11.5, fontWeight: 700,
-    backgroundColor: 'rgba(255,255,255,.92)', padding: [3, 6], borderRadius: 4};
+  return {show: o.show !== false, formatter: o.formatter || '', position: o.position || 'top', color: o.color || INK,
+    fontSize: 11.5, fontWeight: 700, backgroundColor: 'rgba(255,255,255,.92)', padding: [3, 6], borderRadius: 4};
 }
 
 function renderBar(params, api) {
@@ -1226,6 +1274,7 @@ chart.setOption(option);
             .replace('__LEG_PE__', L['pe'])
             .replace('__LEG_BAR__', L['bar']).replace('__BAR_UNIT__', L['bar_unit'])
             .replace('__AXIS__', '\n    '.join(axis_html))
+            .replace('__EXTLABELS__', '\n    '.join(ext_labels))
             .replace('__PILLS__', '\n    '.join(pills))
             .replace('__STARS__', '\n    '.join(stars_html))
             .replace('__TAKEAWAY__', takeaway)
@@ -1240,6 +1289,11 @@ chart.setOption(option);
             'index_mode': IDX,
             'axis_map': {'left': L['price'], 'right1': L['pe'], 'right2': L['bar']},
             'stars_in_blank': all(blank_flags),
+            'ext_labels_no_overlap': all(not rect_overlap(ext_rects[i], ext_rects[j], pad=0)
+                                        for i in range(len(ext_rects)) for j in range(i + 1, len(ext_rects))),
+            'ext_labels': [{'text': re.search(r'>([^<]+)</div>', e).group(1),
+                            'left': float(re.search(r'left:([\d.]+)px', e).group(1)),
+                            'top': float(re.search(r'top:([\d.]+)px', e).group(1))} for e in ext_labels],
             'ai_notes': {'used': notes_used > 0, 'stages_from_ai': notes_used},
             'stage_facts': stage_facts}
     return html, meta
